@@ -144,10 +144,85 @@ static NSRect selectRegion(void) {
     return overlay.selection;
 }
 
-@interface PinView : NSImageView
+static void copyPNG(NSData *png) {
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    if (png) [board clearContents];
+    if (!png || ![board setData:png forType:NSPasteboardTypePNG])
+        message(@"复制失败", @"仍可查看贴图。");
+}
+
+@interface PinView : NSView
+@property(strong) NSImage *image;
+@property(strong) NSMutableArray<NSValue *> *marks;
+@property NSPoint anchor;
+@property NSRect preview;
+@property BOOL drawing;
 @end
+
 @implementation PinView
-- (void)mouseDown:(NSEvent *)event { [self.window performWindowDragWithEvent:event]; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+
+- (void)drawRect:(NSRect)dirty {
+    [self.image drawInRect:self.bounds];
+    [[NSColor colorWithSRGBRed:1 green:0.16 blue:0.16 alpha:1] setStroke];
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    path.lineWidth = 3;
+    for (NSValue *value in self.marks)
+        [path appendBezierPathWithRect:NSInsetRect(value.rectValue, 1.5, 1.5)];
+    if (!NSIsEmptyRect(self.preview))
+        [path appendBezierPathWithRect:NSInsetRect(self.preview, 1.5, 1.5)];
+    [path stroke];
+}
+
+// 以截图原始像素导出，避免 Retina 贴图在普通屏上丢失分辨率。
+- (NSData *)markedPNG {
+    NSImageRep *source = self.image.representations.firstObject;
+    NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:source.pixelsWide pixelsHigh:source.pixelsHigh bitsPerSample:8 samplesPerPixel:4
+        hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    if (!out) return nil;
+    out.size = self.bounds.size;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+    [self drawRect:self.bounds];
+    [NSGraphicsContext restoreGraphicsState];
+    return [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (!(event.modifierFlags & NSEventModifierFlagShift)) {
+        [self.window performWindowDragWithEvent:event];
+        return;
+    }
+    self.drawing = YES;
+    self.anchor = [self convertPoint:event.locationInWindow fromView:nil];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.drawing) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil], a = self.anchor;
+    NSRect r = NSIntersectionRect(self.bounds, NSIntegralRect(NSMakeRect(
+        MIN(a.x,p.x), MIN(a.y,p.y), fabs(a.x-p.x), fabs(a.y-p.y))));
+    self.preview = r.size.width >= 5 && r.size.height >= 5 ? r : NSZeroRect;
+    self.needsDisplay = YES;
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (!self.drawing) return;
+    [self mouseDragged:event];
+    self.drawing = NO;
+    if (NSIsEmptyRect(self.preview)) return;
+    [self.marks addObject:[NSValue valueWithRect:self.preview]];
+    self.preview = NSZeroRect;
+    copyPNG([self markedPNG]);
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    if (!self.marks.count || self.drawing) return;
+    [self.marks removeLastObject];
+    self.needsDisplay = YES;
+    copyPNG([self markedPNG]);
+}
 @end
 
 static NSPanel *pinImage(NSImage *image, NSRect rect) {
@@ -161,8 +236,8 @@ static NSPanel *pinImage(NSImage *image, NSRect rect) {
     panel.animationBehavior = NSWindowAnimationBehaviorNone;
     PinView *view = [[PinView alloc] initWithFrame:NSMakeRect(0,0,rect.size.width,rect.size.height)];
     view.image = image;
-    view.imageScaling = NSImageScaleAxesIndependently;
-    view.toolTip = @"拖动移动 · Esc 关闭贴图";
+    view.marks = [NSMutableArray array];
+    view.toolTip = @"Shift + 拖动标红框 · 右键撤销 · 拖动移动 · Esc 关闭";
     panel.contentView = view;
     [panel orderFrontRegardless];
     return panel;
@@ -205,10 +280,7 @@ static NSImage *capture(NSInteger action, NSRect rect) {
             message(@"截图失败", @"请在系统设置的隐私与安全性中允许 AltSnapQR 录制屏幕。");
             return nil;
         }
-        NSPasteboard *board = NSPasteboard.generalPasteboard;
-        [board clearContents];
-        if (![board setData:png forType:NSPasteboardTypePNG])
-            message(@"复制失败", @"仍可查看贴图。");
+        copyPNG(png);
         return image;
     }
     if (![fs fileExistsAtPath:file.path]) return nil;
